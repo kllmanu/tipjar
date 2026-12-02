@@ -64,6 +64,7 @@
             <span id="jarTitle">Choose a jar</span>
             <span class="currency" id="networkName">ETH</span>
           </div>
+          <p id="ethEurRate" role="status" aria-live="polite">ETH/EUR rate: loading…</p>
 
           <div class="jar-progress">
             <div class="progress-track">
@@ -176,6 +177,7 @@
         signer: null,
         factoryAddress: window.TIP_JAR_FACTORY_ADDRESS || "",
         jarAddress: localStorage.getItem("selectedTipJarAddress") || "",
+        ethEurRate: null,
         legacyJar: false
       };
 
@@ -187,6 +189,7 @@
       const messageInput = document.getElementById("messageInput");
       const statusElement = document.getElementById("status");
       const createStatusElement = document.getElementById("createStatus");
+      const ethEurRateElement = document.getElementById("ethEurRate");
       const factoryInput = document.getElementById("factoryInput");
       const jarList = document.getElementById("jarList");
       const tipsList = document.getElementById("tipsList");
@@ -199,6 +202,56 @@
       function setCreateStatus(message, kind = "") {
         createStatusElement.textContent = message;
         createStatusElement.className = `create-status${kind ? ` ${kind}` : ""}`;
+      }
+
+      const euroFormatter = new Intl.NumberFormat(undefined, {
+        style: "currency",
+        currency: "EUR",
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+      });
+
+      function formatEuroValue(amountWei) {
+        if (state.ethEurRate === null) return "EUR value unavailable";
+
+        const value = Number(ethers.formatEther(amountWei)) * state.ethEurRate;
+        return Number.isFinite(value)
+          ? `≈ ${euroFormatter.format(value)}`
+          : "EUR value unavailable";
+      }
+
+      async function loadEthEurRate() {
+        try {
+          const response = await fetch("https://api.coinbase.com/v2/prices/ETH-EUR/spot", {
+            cache: "no-store"
+          });
+          if (!response.ok) {
+            throw new Error(`Rate service returned HTTP ${response.status}.`);
+          }
+
+          const result = await response.json();
+          const rate = Number(result.data?.amount);
+          if (
+            result.data?.base !== "ETH" ||
+            result.data?.currency !== "EUR" ||
+            !Number.isFinite(rate) ||
+            rate <= 0
+          ) {
+            throw new Error("Rate service returned an invalid ETH/EUR price.");
+          }
+
+          state.ethEurRate = rate;
+          ethEurRateElement.textContent = `1 ETH ≈ ${euroFormatter.format(rate)} (Coinbase spot)`;
+        } catch (error) {
+          state.ethEurRate = null;
+          const message = error instanceof Error ? error.message : String(error);
+          ethEurRateElement.textContent = `ETH/EUR rate unavailable: ${message}`;
+        }
+
+        if (state.provider) {
+          await loadJars();
+          if (state.jarAddress) await loadSelectedJar();
+        }
       }
 
       function getRpcError(error) {
@@ -299,6 +352,9 @@
             allAddresses.map((address) =>
               new ethers.Contract(address, JAR_ABI, state.provider).targetAmount())
           );
+          const jarBalances = await Promise.all(
+            allAddresses.map((address) => state.provider.getBalance(address))
+          );
           const legacyWithdrawnStates = await Promise.all(
             allAddresses.map(async (address) => {
               try {
@@ -314,6 +370,8 @@
           jarList.innerHTML = addresses.map((address) => {
             const index = allAddresses.indexOf(address);
             const targetText = `${ethers.formatEther(jarTargets[index])} ETH target`;
+            const balanceText =
+              `${ethers.formatEther(jarBalances[index])} ETH (${formatEuroValue(jarBalances[index])})`;
             const legacyLabel = legacyWithdrawnStates[index] === true
               ? '<span class="jar-status legacy-status">Legacy · withdrawn</span>'
               : `<span class="jar-status">${targetText}</span>`;
@@ -322,6 +380,7 @@
               <span>
                 ${escapeHtml(jarNames[index])}
                 ${legacyLabel}
+                <span class="jar-status">Balance: ${balanceText}</span>
               </span>
             <span>
               <a class="etherscan-link" href="${etherscanAddressUrl(address)}" target="_blank" rel="noopener noreferrer" data-address-link="true">Etherscan</a>
@@ -477,6 +536,7 @@
               <p>${escapeHtml(tip.message || "A little thanks")}</p>
               <strong class="tip-amount">
                 ${ethers.formatEther(tip.amount)} ETH
+                (${formatEuroValue(tip.amount)})
                 ${tipLink ? '<span class="etherscan-link">View tip ↗</span>' : ""}
               </strong>
             </${rowTag}>
@@ -532,6 +592,7 @@
           await transaction.wait();
           setStatus("Tip delivered. Thank you!");
           messageInput.value = "";
+          await loadJars();
           await loadSelectedJar();
         } catch (error) {
           setStatus(getRpcError(error), "error");
@@ -555,6 +616,7 @@
           setStatus("Withdrawal submitted. Waiting for confirmation...");
           await transaction.wait();
           setStatus("Funds withdrawn.");
+          await loadJars();
           await loadSelectedJar();
         } catch (error) {
           setStatus(getRpcError(error), "error");
@@ -621,6 +683,8 @@
       setInterval(() => {
         if (state.jarAddress) loadSelectedJar();
       }, 15_000);
+      loadEthEurRate();
+      setInterval(loadEthEurRate, 60_000);
       if (window.ethereum) {
         window.ethereum.on("accountsChanged", connectWallet);
       }
